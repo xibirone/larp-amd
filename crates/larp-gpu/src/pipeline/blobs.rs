@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -534,13 +534,66 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Whether the entry named `name` is queued for the writer or on disk at
-/// its full header's length (a damaged one is found when it is read).
+/// The names of the entries in [`entries`]' folder, read once: the menu
+/// hold and the background queue ask about tens of thousands of them, and a
+/// `metadata` call for each was that drain's cost. A blob written during the
+/// run is added by the writer; one found missing or damaged is taken out.
+static PRESENT: OnceLock<RwLock<crate::host::FastSet<String>>> = OnceLock::new();
+
+/// The names on disk, read from the folder on first use.
+fn present() -> Option<&'static RwLock<crate::host::FastSet<String>>> {
+    entries()?;
+    Some(PRESENT.get_or_init(|| RwLock::new(scan_entries())))
+}
+
+fn scan_entries() -> crate::host::FastSet<String> {
+    let mut names = crate::host::FastSet::default();
+    let Some(dir) = entries() else { return names };
+    let Ok(shards) = std::fs::read_dir(&dir) else { return names };
+    for shard in shards.flatten() {
+        if !shard.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Some(first) = shard.file_name().to_str().map(str::to_owned) else { continue };
+        if first.len() != 2 || !first.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(shard.path()) else { continue };
+        for file in files.flatten() {
+            let Some(rest) = file.file_name().to_str().map(str::to_owned) else { continue };
+            if rest.len() == 30 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                names.insert(format!("{first}{rest}"));
+            }
+        }
+    }
+    tracing::debug!(
+        entries = names.len(),
+        dir = %dir.display(),
+        "pipeline blobs: the entries' names read once"
+    );
+    names
+}
+
+/// Whether the entry named `name` is queued for the writer or on disk.
 fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    present().is_some_and(|p| p.read().unwrap_or_else(|e| e.into_inner()).contains(name))
+}
+
+/// Forgets an entry that was found missing or damaged on disk.
+fn forget_present(name: &str) {
+    if let Some(p) = present() {
+        p.write().unwrap_or_else(|e| e.into_inner()).remove(name);
+    }
+}
+
+/// Records an entry the writer has written.
+fn remember(name: &str) {
+    if let Some(p) = present() {
+        p.write().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
+    }
 }
 
 /// What [`read`] found for a pipeline.
@@ -573,6 +626,9 @@ fn read(name: &str) -> Found {
             if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
         }
     };
+    if !matches!(&found, Found::Blob(_)) {
+        forget_present(name);
+    }
     COUNTS.read.add(began.elapsed());
     found
 }
@@ -840,6 +896,7 @@ fn write(name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(&dir, name);
     if !replace && path.is_file() {
+        remember(name);
         return;
     }
     let began = Instant::now();
@@ -859,6 +916,7 @@ fn write(name: &str, blob: &[u8], replace: bool) {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            remember(name);
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);

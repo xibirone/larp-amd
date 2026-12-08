@@ -2500,6 +2500,25 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        // The title sets the same targets again and again (the world does it
+        // per pass): the records and the host call are only needed when
+        // something in the set changed. A new or cut host list sets them
+        // again itself (`set_again`), so the state here is the list's.
+        let same = self.targets_set
+            && self.depth_handle == depth
+            && self.target_handles.as_slice() == handles
+            && self.target_views.len() == handles.len()
+            && self.target_views.iter().zip(handles).all(|(was, &handle)| {
+                crate::descriptor::rtv_record(handle).is_some_and(|now| was.same(&now))
+            })
+            && match (self.depth_view, crate::descriptor::dsv_record(depth)) {
+                (None, None) => true,
+                (Some(was), Some(now)) => was.same(&now),
+                _ => false,
+            };
+        if same {
+            return;
+        }
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
