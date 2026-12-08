@@ -602,6 +602,11 @@ pub(crate) fn set_binding(control: &str, key: Option<u8>) -> Result<(), String> 
     } else {
         return Err(format!("no control {control}"));
     }
+    tracing::info!(
+        control,
+        key = %key.map_or_else(|| "unbound".to_owned(), key_text),
+        "mouse and keyboard: binding changed in the menu"
+    );
     save(&b)
 }
 
@@ -657,16 +662,25 @@ pub(crate) fn capture_allowed(virtual_key: u8) -> bool {
     )
 }
 
+/// The file a bindings file the menu creates starts with.
+const BINDINGS_HEADER: &str = "# Keys for mouse and keyboard as in Darner (darner_mouse = on in options.ini).\n\
+                               # One line per pad control: control = key, key, ...  (# starts a comment)\n\
+                               # Changed in the F10 key bindings menu: a change takes effect at once.\n";
+
 /// Writes the bindings to the file, keeping its comments and the controls it
 /// does not name.
 fn save(b: &Bindings) -> Result<(), String> {
     let Some(Some(path)) = BINDINGS_PATH.get() else {
         return Err("no bindings.ini to write".to_owned());
     };
-    let header = "# Keys for mouse and keyboard as in Darner (darner_mouse = on in options.ini).\n\
-                  # One line per pad control: control = key, key, ...  (# starts a comment)\n\
-                  # Changed in the F10 key bindings menu: a change takes effect at once.\n";
-    let text = std::fs::read_to_string(path).unwrap_or_else(|_| header.to_owned());
+    let text = std::fs::read_to_string(path).unwrap_or_else(|_| BINDINGS_HEADER.to_owned());
+    std::fs::write(path, rewrite_text(&text, b)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The file's text with its control lines brought up to `b`: comments,
+/// `Sensitivity` and lines that name no control stay as they are; an unbound
+/// control's line goes (an empty value is not a binding in Darner's format).
+fn rewrite_text(text: &str, b: &Bindings) -> String {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let all: Vec<(&str, Vec<u8>)> = CONTROLS.iter().map(|&(id, _)| (id, keys_of(b, id))).collect();
     let mut seen: Vec<&str> = Vec::new();
@@ -678,8 +692,6 @@ fn save(b: &Bindings) -> Result<(), String> {
             if let Some((id, keys)) = all.iter().find(|(id, _)| id.eq_ignore_ascii_case(name)) {
                 seen.push(id);
                 if keys.is_empty() {
-                    // An empty value is not a binding in Darner's format: the
-                    // line goes.
                     continue;
                 }
                 let keys: Vec<String> = keys.iter().map(|&key| key_text(key)).collect();
@@ -698,7 +710,7 @@ fn save(b: &Bindings) -> Result<(), String> {
     }
     let mut text = out.join(eol);
     text.push_str(eol);
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    text
 }
 
 /// For the keyboard prompts: the letter the player's layout prints where the US
@@ -1185,5 +1197,25 @@ mod tests {
         ] {
             assert_eq!(super::key(&key_text(key)), Some(key), "{key:#x}");
         }
+    }
+
+    #[test]
+    fn a_changed_binding_is_written_and_read_back() {
+        let text = "# header\nSensitivity = 0.135\nMoveUp = W\nMoveDown = S\nA = Shift, Enter\nB = R, Backspace\n";
+        let mut b = parse(text).unwrap();
+        let up = AXES.iter().position(|name| *name == "MoveUp").unwrap();
+        b.axes[up] = vec![b'Q'];
+        b.buttons.retain(|&(_, bit)| bit != B);
+        let out = rewrite_text(text, &b);
+        assert!(out.contains("MoveUp = Q"), "{out}");
+        assert!(
+            !out.lines().any(|line| line.trim_start().starts_with("B =")),
+            "{out}"
+        );
+        assert!(out.contains("A = Shift, Enter"), "{out}");
+        let read = parse(&out).unwrap();
+        assert_eq!(read.axes[up], vec![b'Q']);
+        assert!(!read.buttons.iter().any(|&(_, bit)| bit == B));
+        assert!(read.buttons.contains(&(0x10, A)) && read.buttons.contains(&(0x0D, A)));
     }
 }

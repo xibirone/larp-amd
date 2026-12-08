@@ -278,11 +278,12 @@ fn bindings_act(s: &mut State, act: u32, keys: &[(u32, u8)]) {
         }
         if let Some((scan, virtual_key)) = keys.iter().copied().find(|(_, vk)| !held.contains(vk)) {
             let id = mnk::CONTROLS[screen.cursor].0;
+            let label = larp_core::i18n::text(mnk::CONTROLS[screen.cursor].1);
             if virtual_key == 0x2E {
                 match mnk::set_binding(id, None) {
                     Ok(()) => {
                         screen.capture = false;
-                        screen.note = Some(larp_core::i18n::text("menu.bindings.cleared").to_owned());
+                        screen.note = Some(larp_core::i18n::format("menu.bindings.cleared", &[&label]));
                     }
                     Err(e) => {
                         screen.capture = false;
@@ -295,10 +296,12 @@ fn bindings_act(s: &mut State, act: u32, keys: &[(u32, u8)]) {
                 screen.note = Some(larp_core::i18n::text("menu.bindings.menu_key").to_owned());
                 return;
             }
-            match mnk::set_binding(id, Some(mnk::captured_key(scan, virtual_key))) {
+            let key = mnk::captured_key(scan, virtual_key);
+            match mnk::set_binding(id, Some(key)) {
                 Ok(()) => {
                     screen.capture = false;
-                    screen.note = Some(larp_core::i18n::text("menu.bindings.saved").to_owned());
+                    let set = format!("{label} = {}", mnk::key_text(key));
+                    screen.note = Some(larp_core::i18n::format("menu.bindings.set", &[&set]));
                 }
                 Err(e) => {
                     screen.capture = false;
