@@ -371,7 +371,14 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    // The bindings screen reads the keys themselves; elsewhere only the
+    // actions held matter.
+    let raw: Vec<(u32, u8)> = if menu::is_open() {
+        keys.iter().map(|k| (k.scan_code, k.virtual_key)).collect()
+    } else {
+        Vec::new()
+    };
+    if menu::input(held, anything, &raw) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)

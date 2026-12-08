@@ -386,28 +386,13 @@ fn parse(file: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
-static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
-    let (from, text) = match std::env::var_os("LARP_MNK_BINDINGS") {
-        Some(path) => match std::fs::read_to_string(&path) {
-            Ok(text) => (path.to_string_lossy().into_owned(), text),
-            Err(e) => {
-                tracing::warn!(path = %path.to_string_lossy(), error = %e, "mouse and keyboard: bindings file not read, Darner's defaults used");
-                ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())
-            }
-        },
-        // Unset: `bindings.ini` in the package's folder (beside `series-x.cmd`), then in
-        // `bin\`, if there is one; else Darner's defaults.
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|exe| {
-                let bin = exe.parent()?.to_path_buf();
-                let root = bin.parent().map(std::path::Path::to_path_buf);
-                root.into_iter().chain(Some(bin)).map(|dir| dir.join("bindings.ini")).find(|f| f.is_file())
-            })
-            .and_then(|file| std::fs::read_to_string(&file).ok().map(|text| (file.display().to_string(), text)))
-            .unwrap_or_else(|| ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())),
-    };
-    match parse(&text) {
+/// Where the bindings were read from and are written back to (the F10
+/// key bindings menu); `None` if there is no file to name.
+static BINDINGS_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+static BINDINGS: LazyLock<std::sync::RwLock<Bindings>> = LazyLock::new(|| {
+    let (from, text, path) = bindings_source();
+    let parsed = match parse(&text) {
         Ok(b) => {
             tracing::info!(
                 from,
@@ -428,15 +413,72 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
                 axes: Default::default(),
             })
         }
-    }
+    };
+    let _ = BINDINGS_PATH.set(path);
+    std::sync::RwLock::new(parsed)
 });
+
+/// The bindings' file, the text and the path to write it back to: the
+/// environment's (`LARP_MNK_BINDINGS`), the package's or `bin\`'s, else the
+/// package's for the menu to write.
+fn bindings_source() -> (String, String, Option<std::path::PathBuf>) {
+    if let Some(path) = std::env::var_os("LARP_MNK_BINDINGS") {
+        let path = std::path::PathBuf::from(path);
+        return match std::fs::read_to_string(&path) {
+            Ok(text) => (path.display().to_string(), text, Some(path)),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "mouse and keyboard: bindings file not read, Darner's defaults used"
+                );
+                ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned(), Some(path))
+            }
+        };
+    }
+    let dirs = std::env::current_exe().ok().and_then(|exe| {
+        let bin = exe.parent()?.to_path_buf();
+        let root = bin.parent().map(std::path::Path::to_path_buf);
+        Some((root, bin))
+    });
+    if let Some((root, bin)) = dirs {
+        let found = root
+            .iter()
+            .chain(Some(&bin))
+            .map(|dir| dir.join("bindings.ini"))
+            .find(|f| f.is_file());
+        if let Some(file) = found {
+            return match std::fs::read_to_string(&file) {
+                Ok(text) => (file.display().to_string(), text, Some(file)),
+                Err(e) => {
+                    tracing::warn!(
+                        path = %file.display(),
+                        error = %e,
+                        "mouse and keyboard: bindings file not read, Darner's defaults used"
+                    );
+                    ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned(), Some(file))
+                }
+            };
+        }
+        // No file yet: the menu writes one beside the launcher.
+        let file = root.unwrap_or(bin).join("bindings.ini");
+        return ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned(), Some(file));
+    }
+    ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned(), None)
+}
+
+/// The bindings for reading (the pad's poll, the prompts and the menu).
+fn bindings() -> std::sync::RwLockReadGuard<'static, Bindings> {
+    BINDINGS.read().unwrap_or_else(|e| e.into_inner())
+}
+
 
 /// The keys bound to each gamepad control, first choice first, for the keyboard
 /// prompts (`larp_game::prompts::use_bound_keys`); `None` while mouse and keyboard
 /// is off. The right stick is the mouse, so a look way without a key has none.
 /// Ported from Darner (`mnk::prompt_keys`).
 pub fn prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
-    enabled().then(|| bound_controls(&BINDINGS))
+    enabled().then(|| bound_controls(&bindings()))
 }
 
 /// [`prompt_keys`] for one set of bindings.
@@ -485,6 +527,178 @@ fn bound_controls(b: &Bindings) -> Vec<(PadControl, Vec<u8>)> {
         .filter(|(i, (_, keys))| *i < 6 || !keys.is_empty())
         .map(|(_, (&control, keys))| (control, keys.clone()));
     buttons.chain(axes).collect()
+}
+
+/// The controls the key bindings menu lists, in its order: the file's name
+/// and the label's translation key.
+pub(crate) const CONTROLS: &[(&str, &str)] = &[
+    ("MoveUp", "menu.binding.move_up"),
+    ("MoveDown", "menu.binding.move_down"),
+    ("MoveLeft", "menu.binding.move_left"),
+    ("MoveRight", "menu.binding.move_right"),
+    ("LookUp", "menu.binding.look_up"),
+    ("LookDown", "menu.binding.look_down"),
+    ("LookLeft", "menu.binding.look_left"),
+    ("LookRight", "menu.binding.look_right"),
+    ("LT", "menu.binding.left_trigger"),
+    ("RT", "menu.binding.right_trigger"),
+    ("A", "menu.binding.a"),
+    ("B", "menu.binding.b"),
+    ("X", "menu.binding.x"),
+    ("Y", "menu.binding.y"),
+    ("LB", "menu.binding.left_shoulder"),
+    ("RB", "menu.binding.right_shoulder"),
+    ("LS", "menu.binding.left_stick"),
+    ("RS", "menu.binding.right_stick"),
+    ("Menu", "menu.binding.menu"),
+    ("View", "menu.binding.view"),
+    ("DpadUp", "menu.binding.dpad_up"),
+    ("DpadDown", "menu.binding.dpad_down"),
+    ("DpadLeft", "menu.binding.dpad_left"),
+    ("DpadRight", "menu.binding.dpad_right"),
+];
+
+fn button_bit(control: &str) -> Option<u32> {
+    BUTTON_NAMES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(control))
+        .map(|&(_, bit)| bit)
+}
+
+fn axis_index(control: &str) -> Option<usize> {
+    AXES.iter().position(|name| name.eq_ignore_ascii_case(control))
+}
+
+/// The keys `b` binds to `control`, in the file's order.
+fn keys_of(b: &Bindings, control: &str) -> Vec<u8> {
+    if let Some(bit) = button_bit(control) {
+        b.buttons.iter().filter(|&&(_, on)| on == bit).map(|&(key, _)| key).collect()
+    } else if let Some(index) = axis_index(control) {
+        b.axes[index].clone()
+    } else {
+        Vec::new()
+    }
+}
+
+/// The keys bound to `control` now, for the menu.
+pub(crate) fn binding_keys(control: &str) -> Vec<u8> {
+    keys_of(&bindings(), control)
+}
+
+/// Binds `key` (none: unbinds) to `control`: the running pad uses it at once,
+/// and the bindings file is written.
+pub(crate) fn set_binding(control: &str, key: Option<u8>) -> Result<(), String> {
+    let mut b = BINDINGS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(bit) = button_bit(control) {
+        b.buttons.retain(|&(_, on)| on != bit);
+        if let Some(key) = key {
+            b.buttons.push((key, bit));
+        }
+    } else if let Some(index) = axis_index(control) {
+        b.axes[index].clear();
+        if let Some(key) = key {
+            b.axes[index].push(key);
+        }
+    } else {
+        return Err(format!("no control {control}"));
+    }
+    save(&b)
+}
+
+/// A key's name, as `bindings.ini` writes it.
+pub(crate) fn key_text(key: u8) -> String {
+    match key {
+        1 => "Mouse1".to_owned(),
+        2 => "Mouse2".to_owned(),
+        4 => "Mouse3".to_owned(),
+        5 => "Mouse4".to_owned(),
+        6 => "Mouse5".to_owned(),
+        0x08 => "Backspace".to_owned(),
+        0x09 => "Tab".to_owned(),
+        0x0D => "Enter".to_owned(),
+        0x0E => "WheelUp".to_owned(),
+        0x0F => "WheelDown".to_owned(),
+        0x10 => "Shift".to_owned(),
+        0x11 => "Ctrl".to_owned(),
+        0x12 => "Alt".to_owned(),
+        0x1B => "Esc".to_owned(),
+        0x20 => "Space".to_owned(),
+        0x25 => "Left".to_owned(),
+        0x26 => "Up".to_owned(),
+        0x27 => "Right".to_owned(),
+        0x28 => "Down".to_owned(),
+        key if key.is_ascii_alphanumeric() => (key as char).to_ascii_uppercase().to_string(),
+        key => format!("0x{key:02X}"),
+    }
+}
+
+/// The key a press of `scan_code` (the keyboard's place) and `virtual_key`
+/// binds: the letter at that place (the same key under the fingers on every
+/// layout, as [`binding_held`] reads it), a plain modifier for either side,
+/// else the virtual key.
+pub(crate) fn captured_key(scan_code: u32, virtual_key: u8) -> u8 {
+    if let Some(&(_, letter)) = LETTER_POSITIONS.iter().find(|(scan, _)| *scan == scan_code) {
+        return letter;
+    }
+    match virtual_key {
+        0xA0 | 0xA1 => 0x10,
+        0xA2 | 0xA3 => 0x11,
+        0xA4 | 0xA5 => 0x12,
+        _ => virtual_key,
+    }
+}
+
+/// Whether a key may be bound from the menu: not one the menu itself uses
+/// (F6 to F10, the arrows, Enter, Esc, Tab, the page keys, Delete).
+pub(crate) fn capture_allowed(virtual_key: u8) -> bool {
+    !matches!(
+        virtual_key,
+        0x75 | 0x76 | 0x78 | 0x79 | 0x25..=0x28 | 0x0D | 0x1B | 0x09 | 0x21 | 0x22 | 0x2E
+    )
+}
+
+/// Writes the bindings to the file, keeping its comments and the controls it
+/// does not name.
+fn save(b: &Bindings) -> Result<(), String> {
+    let Some(Some(path)) = BINDINGS_PATH.get() else {
+        return Err("no bindings.ini to write".to_owned());
+    };
+    let header = "# Keys for mouse and keyboard as in Darner (darner_mouse = on in options.ini).\n\
+                  # One line per pad control: control = key, key, ...  (# starts a comment)\n\
+                  # Changed in the F10 key bindings menu: a change takes effect at once.\n";
+    let text = std::fs::read_to_string(path).unwrap_or_else(|_| header.to_owned());
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let all: Vec<(&str, Vec<u8>)> = CONTROLS.iter().map(|&(id, _)| (id, keys_of(b, id))).collect();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let body = line.split('#').next().unwrap_or("").trim();
+        if let Some((name, _)) = body.split_once('=') {
+            let name = name.trim();
+            if let Some((id, keys)) = all.iter().find(|(id, _)| id.eq_ignore_ascii_case(name)) {
+                seen.push(id);
+                if keys.is_empty() {
+                    // An empty value is not a binding in Darner's format: the
+                    // line goes.
+                    continue;
+                }
+                let keys: Vec<String> = keys.iter().map(|&key| key_text(key)).collect();
+                out.push(format!("{id} = {}", keys.join(", ")));
+                continue;
+            }
+        }
+        out.push(line.to_owned());
+    }
+    for (id, keys) in &all {
+        if keys.is_empty() || seen.contains(id) {
+            continue;
+        }
+        let keys: Vec<String> = keys.iter().map(|&key| key_text(key)).collect();
+        out.push(format!("{id} = {}", keys.join(", ")));
+    }
+    let mut text = out.join(eol);
+    text.push_str(eol);
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// For the keyboard prompts: the letter the player's layout prints where the US
@@ -541,10 +755,10 @@ fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
 /// driving only that. Driving: W and S are the triggers, Shift and Ctrl
 /// pitch (the table's stick clicks on them are off).
 fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    let b = &*BINDINGS;
+    let b = bindings();
     let driving = seat == VehicleSeat::Driver;
     if *BINDINGS_ONLY {
-        return bound_only_pad(keys, b, driving);
+        return bound_only_pad(keys, &b, driving);
     }
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
@@ -949,5 +1163,27 @@ mod tests {
         assert_eq!((on_foot.left_y, on_foot.right_trigger), (1.0, 0.0));
         let driving = stand_in_pad(&w, VehicleSeat::Driver);
         assert_eq!((driving.left_y, driving.right_trigger), (0.0, 1.0));
+    }
+
+    #[test]
+    fn captured_keys_are_what_the_bindings_read() {
+        // The letter at the key's place, not the layout's letter.
+        assert_eq!(captured_key(0x11, b'Z'), b'W');
+        assert_eq!(captured_key(0x1E, b'Q'), b'A');
+        // Either Shift is plain Shift; a letter outside the places is its virtual key.
+        assert_eq!(captured_key(0x2A, 0xA0), 0x10);
+        assert_eq!(captured_key(0x27, b'M'), b'M');
+        assert!(!capture_allowed(0x26));
+        assert!(capture_allowed(b'W'));
+    }
+
+    #[test]
+    fn key_text_reads_back_as_the_same_key() {
+        for key in [
+            b'W', b'Q', b'7', 0x08, 0x09, 0x0D, 0x10, 0x11, 0x12, 0x1B, 0x20, 0x25, 0x26, 0x27, 0x28, 1, 2, 4, 0x2E,
+            0xA0,
+        ] {
+            assert_eq!(super::key(&key_text(key)), Some(key), "{key:#x}");
+        }
     }
 }
