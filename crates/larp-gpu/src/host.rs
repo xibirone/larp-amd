@@ -3661,9 +3661,13 @@ struct Deferred {
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
-    /// Buffer ranges refreshed since the last title copy (host copy,
-    /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: FastSet<(usize, usize, usize)>,
+    /// Buffer ranges refreshed in the list's current refresh epoch (host
+    /// copy, address, bytes → the epoch): refreshing them again in the same
+    /// epoch would find the same bytes. An epoch ends at a title copy or a
+    /// run step (`HostList::defer`, `defer_copy`), which may write title
+    /// memory; its number is in [`HostList::refresh_epoch`], so the end is
+    /// one increment, not a clear of the set's whole capacity.
+    refreshed: FastMap<(usize, usize, usize), u64>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -11052,7 +11056,6 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
-        deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -11224,7 +11227,8 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
+        let epoch = self.refresh_epoch.load(Ordering::Relaxed);
+        if deferred.refreshed.insert(key, epoch) != Some(epoch) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
@@ -11245,7 +11249,8 @@ impl HostList {
         let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
-        if deferred.refreshed.insert(key) {
+        let epoch = self.refresh_epoch.load(Ordering::Relaxed);
+        if deferred.refreshed.insert(key, epoch) != Some(epoch) {
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
         }
     }
@@ -11655,19 +11660,20 @@ impl HostList {
         std::mem::take(&mut self.deferred().open_uses)
     }
 
-    /// What the list's refreshes are at: its number and how often
-    /// `refreshed` was emptied since. While the key is the same, a refresh
-    /// the list asked for is in `refreshed`.
+    /// What the list's refreshes are at: its number and its refresh epoch
+    /// (`refreshed` holds the ranges noted in the current one). While the
+    /// key is the same, a refresh the list asked for is in `refreshed`.
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
         (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
     }
 
     /// Diagnostics (the repeat check): whether the list asked a refresh of
-    /// `len` bytes at `address` of `shadow` since `refreshed` was last
-    /// emptied.
+    /// `len` bytes at `address` of `shadow` in the current epoch.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn refresh_asked(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
-        self.deferred().refreshed.contains(&(std::sync::Arc::as_ptr(shadow) as usize, address, len))
+        let deferred = self.deferred();
+        let epoch = self.refresh_epoch.load(Ordering::Relaxed);
+        deferred.refreshed.get(&(std::sync::Arc::as_ptr(shadow) as usize, address, len)) == Some(&epoch)
     }
 
     /// Holds host copy `shadow` (one whose card buffer is the layer's,
@@ -11767,7 +11773,6 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
-        deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
