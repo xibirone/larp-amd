@@ -195,13 +195,28 @@ fn act_on(s: &mut State, act: u32, keys: &[(u32, u8)]) {
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
     if o == BINDINGS_ROW {
-        if act & CONFIRM != 0 {
+        if act & UP != 0 {
+            s.menu.cursor[page] = (at + list.len() - 1) % list.len();
+        } else if act & DOWN != 0 {
+            s.menu.cursor[page] = (at + 1) % list.len();
+        } else if act & CONFIRM != 0 {
             s.menu.bindings = Some(BindingsScreen::default());
             s.menu.keys_held = keys.iter().map(|&(_, vk)| vk).collect();
         } else if act & (LEFT | PREV_PAGE) != 0 {
             s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
         } else if act & (RIGHT | NEXT_PAGE) != 0 {
             s.menu.page = (page + 1) % PAGES.len();
+        } else if act & BACK != 0 {
+            close(s);
+            return;
+        }
+        // The cursor's row stays in view.
+        let at = s.menu.cursor[page];
+        let top = &mut s.menu.top[page];
+        if at < *top {
+            *top = at;
+        } else if at >= *top + VISIBLE {
+            *top = at + 1 - VISIBLE;
         }
         return;
     }
