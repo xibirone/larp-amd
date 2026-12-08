@@ -423,6 +423,13 @@ fn dispatched_list() -> &'static HashSet<String> {
 fn hold_drawn() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        if preload() {
+            tracing::info!(
+                "pipelines: preload run: every pipeline of earlier runs' list is made, then the run ends \
+                 (LARP_PRELOAD)"
+            );
+            return false;
+        }
         if !parse_hold_drawn(std::env::var("LARP_PIPELINE_HOLD").ok().as_deref()) {
             tracing::info!("pipelines: the title is held until every queued pipeline is made (LARP_PIPELINE_HOLD=all)");
             return false;
@@ -453,6 +460,35 @@ fn hold_drawn() -> bool {
 
 /// Entries the drawn list needs for a `drawn` hold ([`hold_drawn`]).
 const DRAWN_HOLD_MIN: usize = 200;
+
+/// `LARP_PRELOAD=1`: a pipeline preload run: every pipeline of earlier runs'
+/// list is made, the cache saved, and the process ends before any input, so
+/// the next start's menu hold is short.
+fn preload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PRELOAD").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes")
+        })
+    })
+}
+
+/// `LARP_PRELOAD_FLUSH_S` (default 120): the longest a preload run waits for
+/// the blob writer before it saves and ends.
+fn preload_flush() -> Duration {
+    static SECS: OnceLock<u64> = OnceLock::new();
+    Duration::from_secs(*SECS.get_or_init(|| {
+        std::env::var("LARP_PRELOAD_FLUSH_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| (1..=3600).contains(v))
+            .unwrap_or(120)
+    }))
+}
 
 fn parse_hold_drawn(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim().eq_ignore_ascii_case("drawn"))
@@ -1382,6 +1418,16 @@ fn progress() {
                             held_ms = held_ms(),
                             "pipelines: every queued one is made, the title gets its input"
                         );
+                    }
+                    if preload() {
+                        tracing::info!(
+                            made,
+                            flush_s = preload_flush().as_secs(),
+                            "preload: every queued pipeline is made; the cache is saved and the run ends"
+                        );
+                        super::blobs::wait_written(preload_flush().as_secs());
+                        super::save_pipeline_cache();
+                        std::process::exit(0);
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {

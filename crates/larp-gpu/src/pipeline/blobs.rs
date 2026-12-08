@@ -947,10 +947,18 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+/// Waits up to `secs` for the writer's queue to be written: a preload run,
+/// before it saves the cache and ends.
+pub(crate) fn wait_written(secs: u64) {
+    let began = Instant::now();
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(secs) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
-pub(crate) fn end() {
-    let began = Instant::now();
+pub(crate) fn end() {    let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
