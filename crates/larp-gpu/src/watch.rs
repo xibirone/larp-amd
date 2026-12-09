@@ -17,7 +17,7 @@
 //! A system call writing into a guarded block fails (none is known to).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -90,7 +90,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // Known views would fail the asking of every run they are in: left to
     // `writes`, which guards them.
     {
-        let g = guards();
+        let g = guards_read();
         let before = pieces.len();
         pieces.retain(|p| !known_view(&g, p.0));
         for _ in pieces.len()..before {
@@ -204,7 +204,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if known_view(&guards(), first) {
+        if known_view(&guards_read(), first) {
             crate::vmcalls::spared();
             continue;
         }
@@ -376,7 +376,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // A known view: the asking would fail.
-    let view = known_view(&guards(), first);
+    let view = known_view(&guards_read(), first);
     if view {
         crate::vmcalls::spared();
     }
@@ -466,7 +466,11 @@ struct Guards {
     views: BTreeSet<usize>,
 }
 
-static GUARDS: Mutex<Guards> = Mutex::new(Guards {
+/// The blocks the guards hold, as a hint for the no-guard fast path: the sum
+/// of `protected` and `alias`, stored when a write guard is dropped.
+static GUARDED: AtomicUsize = AtomicUsize::new(0);
+
+static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     protected: BTreeSet::new(),
     clean: BTreeSet::new(),
     absent: BTreeSet::new(),
@@ -525,8 +529,72 @@ fn known_view(g: &Guards, block: usize) -> bool {
     g.views.contains(&block) || g.protected.contains(&block) || g.absent.contains(&block)
 }
 
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    locked(&GUARDS, 0)
+/// A write guard of [`GUARDS`] that stores the live block count as it drops.
+struct Guarded(std::sync::RwLockWriteGuard<'static, Guards>);
+
+impl std::ops::Deref for Guarded {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Guarded {
+    fn deref_mut(&mut self) -> &mut Guards {
+        &mut self.0
+    }
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        GUARDED.store(self.0.protected.len() + self.0.alias.len(), Ordering::Relaxed);
+    }
+}
+
+/// The guards, write lock taken: for adding, opening or forgetting blocks.
+fn guards() -> Guarded {
+    Guarded(guards_write())
+}
+
+/// The guards, read lock taken: for asking what is guarded.
+fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
+    let g = match GUARDS.try_read() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
+            let g = GUARDS.read().unwrap_or_else(|e| e.into_inner());
+            let us = started.elapsed().as_micros() as u64;
+            LOCK_WAITS[0].fetch_add(us, Ordering::Relaxed);
+            if us >= 100 {
+                LOCK_WAITS[2].fetch_add(1, Ordering::Relaxed);
+            }
+            g
+        }
+    };
+    crate::stall::took(0);
+    g
+}
+
+fn guards_write() -> std::sync::RwLockWriteGuard<'static, Guards> {
+    let g = match GUARDS.try_write() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
+            let g = GUARDS.write().unwrap_or_else(|e| e.into_inner());
+            let us = started.elapsed().as_micros() as u64;
+            LOCK_WAITS[0].fetch_add(us, Ordering::Relaxed);
+            if us >= 100 {
+                LOCK_WAITS[2].fetch_add(1, Ordering::Relaxed);
+            }
+            g
+        }
+    };
+    crate::stall::took(0);
+    g
 }
 
 /// The write-watch journal, shared read lock taken.
@@ -576,35 +644,12 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
 /// 100 us or more.
 pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// `lock`'s guard, the wait counted in [`LOCK_WAITS`] (`which`: 0 the
-/// guards, 1 the journal) when it is not free at once.
-fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'static, T> {
-    let g = match lock.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let what = if which == 0 { crate::stall::Doing::GuardsLock } else { crate::stall::Doing::JournalLock };
-            let _noted = crate::stall::doing(what, 0);
-            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[which].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
-            if us >= 100 {
-                LOCK_WAITS[2 + which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            g
-        }
-    };
-    crate::stall::took(which);
-    g
-}
-
 /// For [`crate::stall`]: whether the guards' lock and the journal's are
 /// held now, and what can be seen without waiting (reads in place and
 /// changes of mapping).
 pub(crate) fn locks_state() -> (bool, bool, String) {
     let mut text = String::new();
-    let guards_held = matches!(GUARDS.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+    let guards_held = matches!(GUARDS.try_read(), Err(std::sync::TryLockError::WouldBlock));
     let journal_held = matches!(JOURNAL.try_write(), Err(std::sync::TryLockError::WouldBlock));
     match SPANS.try_lock() {
         Ok(s) => {
@@ -633,7 +678,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // pages: 0.6 ms for the title's 174 MB heap, 16 times a frame, and most
     // of the 68 ms a frame of "guards".
     let known = {
-        let g = guards();
+        let g = guards_read();
         let first = start / BLOCK;
         g.protected.contains(&first) || g.absent.contains(&first) || g.views.contains(&first)
     };
@@ -840,7 +885,7 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
         return 3;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let g = match GUARDS.try_lock() {
+    let g = match GUARDS.try_read() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return 1,
@@ -960,6 +1005,19 @@ pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
     for &(at, len) in &ranges {
         crate::finals::written(at, len, true);
     }
+    if GUARDED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    {
+        let g = guards_read();
+        let any = ranges.iter().any(|&(at, len)| {
+            let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+            g.protected.range(range.clone()).next().is_some() || g.alias.range(range).next().is_some()
+        });
+        if !any {
+            return;
+        }
+    }
     let ranges = ranges.into_iter();
     // The byte ranges whose guarded blocks are opened.
     let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -1070,10 +1128,27 @@ fn write_begins(at: usize, len: usize) {
     crate::finals::written(at, len, false);
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
-    let mut g = guards();
-    open(&mut g, at, end);
     #[cfg(feature = "diagnostics")]
     unobserve(at, end);
+    open_guarded(at, end);
+}
+
+/// Opens the guarded blocks of `[at, end)`, if any meet it. The common
+/// title copy meets none: a shared read says so, without the write lock and
+/// without `open`'s scans.
+fn open_guarded(at: usize, end: usize) {
+    if GUARDED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    {
+        let g = guards_read();
+        let range = at / BLOCK..end.div_ceil(BLOCK);
+        if g.protected.range(range.clone()).next().is_none() && g.alias.range(range).next().is_none() {
+            return;
+        }
+    }
+    let mut g = guards();
+    open(&mut g, at, end);
 }
 
 /// A write of ours into title memory `[at, at + len)` is done (after
@@ -1604,7 +1679,7 @@ pub(crate) fn observe(start: usize, end: usize) {
     if !crate::writers::observing() || start >= end {
         return;
     }
-    let g = guards();
+    let g = guards_read();
     let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
     for block in start / BLOCK..end.div_ceil(BLOCK) {
         if g.protected.contains(&block) || g.absent.contains(&block) || g.views.contains(&block) || observed.contains_key(&block) {

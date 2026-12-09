@@ -94,8 +94,8 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -786,11 +786,42 @@ impl Registry {
     }
 }
 
-static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+static REGISTRY: RwLock<Option<Registry>> = RwLock::new(None);
+
+/// Entries in the registry, as a hint for [`ours`]'s no-entry fast path.
+static REGISTRY_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+/// Registry operations in progress: a seqlock so [`ours`] cannot skip while
+/// an entry is being added or removed.
+static REGISTRY_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+struct RegistryBusy;
+
+impl RegistryBusy {
+    fn new() -> RegistryBusy {
+        REGISTRY_BUSY.fetch_add(1, AcqRel);
+        RegistryBusy
+    }
+}
+
+impl Drop for RegistryBusy {
+    fn drop(&mut self) {
+        REGISTRY_BUSY.fetch_sub(1, Release);
+    }
+}
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Registry::default))
+    let _busy = RegistryBusy::new();
+    let mut g = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let r = g.get_or_insert_with(Registry::default);
+    let out = f(r);
+    REGISTRY_ENTRIES.store(r.entries.len(), Release);
+    out
+}
+
+/// The registry, read lock taken: for asking whether a write meets an entry.
+fn with_registry_read<R>(f: impl FnOnce(&Registry) -> R) -> Option<R> {
+    let g = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().map(f)
 }
 
 /// An upload waiting for a drain.
@@ -2663,9 +2694,15 @@ pub(crate) fn ours(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    // No entry and no registry operation in progress: nothing can be
+    // registered between this check and the return. The writer's live-count
+    // store happens before its busy count falls.
+    if REGISTRY_BUSY.load(Acquire) == 0 && REGISTRY_ENTRIES.load(Acquire) == 0 {
+        return;
+    }
     for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
         let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
-        with_registry(|r| {
+        let _ = with_registry_read(|r| {
             let hit = r.meeting(start, end);
             if hit.is_empty() {
                 return;
