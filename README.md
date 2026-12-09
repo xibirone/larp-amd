@@ -17,7 +17,7 @@ larp is a compatibility layer that runs Xbox Series titles natively on Windows, 
 
 The first start builds the shaders for your card once. That takes 10–30 minutes, and the panel at the top counts it; nothing is frozen. Later starts take seconds.
 
-While running: **F10** opens the graphics settings (the same as the launcher's Graphics tab), **F9** shows the frame rate and memory use.
+While running: **F10** opens the graphics settings (the same as the launcher's Graphics tab); its **Key bindings...** row rebinds the mouse and keyboard keys. **F9** shows the frame rate and memory use.
 
 | Your card | Console the launcher picks |
 |---|---|
@@ -50,6 +50,8 @@ Every setting says what it does under it. Options that do nothing on your card a
 | Crash while the shaders are built (RX 9000, `amdxc64.dll`) | Fixed in 4.6. Using an older build? Set **Problems → Shader wave width → 32**. |
 | Crash right after the shaders, or later: `exit -2005270523` (the graphics card lost) | Keep **Problems → GPU crash data** on: larp learns from the crash and the next start avoids it. Still happening? Send the logs. |
 | Short stutters while driving | **Problems → Pipeline wait → 8 ms** |
+| Crash at world entry inside `amd_fidelityfx_upscaler_dx12.dll` (`0xC0000005`, FSR 4.1.2) | Set `fsr_version = 3.1` in `options.ini` (or `LARP_FSR_VERSION=3.1`): the 3.1.6 upscaler ran the same intro without the crash. |
+| Binoculars/scope wrong or unusable, or textures look wrong with frame generation on | Turn **Frame Generation** off in `F10` (or `frame_generation = off` in `settings.ini`); set texture/quality overrides back to `default` too. |
 | Map or pause menu stays blue (8 GB cards) | Fixed in 4.6; else set `stream_budget = default` in `options.ini` |
 | FSR frame generation stutters, flickers or shows black frames | **Problems → Frame generation pacing → larp**, and turn off AMD Adrenalin's global Anti-Lag for larp |
 | "memory allocation of ... bytes failed" | Set Windows' page file to "System managed" (larp needs about 11 GB) |

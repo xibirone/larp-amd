@@ -41,6 +41,14 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   3. Launch `series-s.cmd`.
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
 
+### B2. `0xC0000005` at world entry inside `amd_fidelityfx_upscaler_dx12.dll` (FSR 4.1.2)
+- **Cause:** the host **FSR upscaler 4.1.2** calls the D3D12 runtime as the title enters its world; the first-chance/unhandled access violation is in `D3D12Core.dll`, called from `amd_fidelityfx_upscaler_dx12.dll`, and the GPU then reports device removed (`0x887A0006`). Seen on an RX 7800 XT (RDNA 3), driver `32.0.32029.2010`, 4K output with FSR.
+- **Fix:** pin the upscaler to 3.1. In `Larp\options.ini` set:
+  ```ini
+  fsr_version = 3.1
+  ```
+  (the launcher reads the same key), or set `LARP_FSR_VERSION=3.1`. The loader selects the 3.1.6 upscaler. On the RX 7800 XT the 3.1.6 path ran a 45-minute session through the same intro without the crash. Keep `gpu_debug = on` so a new crash still names the command lists.
+
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
 - **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
 - **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
@@ -117,6 +125,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Missing Voices / Audio During Phone Calls:**
   - **Fixed in [`v2026.12.05-enhanced-v5`](https://github.com/gamingwithhomie/larp/releases/latest)+** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `larp-formats`). Replace `Larp\bin\larp.exe` with the latest release.
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F10`.)*
+- **Binoculars/scope unusable or textures look wrong with Frame Generation on:**
+  - Turn **Frame Generation** off in `F10` (or set `frame_generation = off` in `data\7952987A\settings.ini`) and retry. A first-person scope is the hardest case for generated frames; the 2026-12-08 RX 7800 XT run showed wrong textures and an unusable binocular view with FSR 2x. Also restore any texture/quality overrides to `default` if the picture still differs.
 - **Windows Defender Flagging `larp.exe` / `larp.zip`:**
   - False positive: `larp.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p larp` yourself.
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**

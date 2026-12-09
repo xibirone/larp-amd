@@ -3,6 +3,48 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased — local perf test] — 2026-12-08
+
+Local `perf/mechanical-wins` test build; not a release. No shader-translation
+change, so the shader cache key and the pipeline blobs are unchanged.
+
+### Added
+- **F10 → Key bindings...** (right after the mouse and keyboard switch): lists
+  the 24 Darner controls and their keys; Enter captures a key, Delete clears,
+  B/Esc goes back. Changes apply to the running pad at once and are written to
+  `bindings.ini` (comments and `Sensitivity` kept). A letter is stored by the
+  key's place (WASD stays under the fingers on AZERTY); the menu's own keys are
+  refused; mouse buttons stay seat-based.
+- **`LARP_PRELOAD=1`** (options.ini `preload = on`): makes every pipeline of
+  earlier runs' list once, flushes the blobs, saves the lists and exits before
+  any input, so the next start's menu hold is short.
+- **`LARP_FSR_VERSION`** (launcher `fsr_version`): pins the FSR upscaler
+  version. `3.1` selects 3.1.6; the 4.1.2 upscaler crashed at world entry on
+  an RX 7800 XT (`0xC0000005` in `amd_fidelityfx_upscaler_dx12.dll`).
+
+### Changed
+- The pipeline blob entry names are read from the folder once and checked in
+  memory, not with a `metadata` call per listed pipeline; the menu hold's
+  ~83k pass-overs and the background drain are faster.
+- A title copy or run step ends the list's refresh set with one epoch
+  increment instead of clearing the set's capacity.
+- A render-target set that did not change (same handles, depth and RTV/DSV
+  records) is not rebuilt or re-recorded.
+
+### Fixed
+- The Key bindings row no longer traps the cursor: Up/Down move off it and
+  Esc/B closes from it.
+- The bindings screen says what was set and logs it; a write round-trip test
+  keeps comments, `Sensitivity` and untouched multi-key lines.
+
+### Notes
+- 2026-12-08 RX 7800 XT run: after the blob index the hold was 6.9 s for
+  4,174 drawn+dispatched, with 0 logged pipeline waits and 0 stalls; 30 fps
+  at 7,384 draws. The remaining stutter is the background pipeline compile;
+  the preload run finishes it.
+- FSR frame generation 2x with the binoculars/scope showed wrong textures on
+  that run; keep frame generation off for scopes until the base rate is 30+.
+
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
 Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader recompile: yes.

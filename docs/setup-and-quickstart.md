@@ -85,6 +85,17 @@ pipelines: every queued one is made, the title gets its input
 ```
 your controller, keyboard, and mouse will immediately work!
 
+### Step 6 — Mouse and Keyboard Keys
+Open `F10` → **Key bindings...**, the row right after **Mouse and keyboard (Darner)**. It lists the
+24 controls (`Move forward`/`back`/`left`/`right`, look, triggers, buttons, sticks, Menu/View, D-pad)
+with the keys bound to them:
+- **Up/Down** select, **Enter** captures the next key you press, **Delete** clears the control, and
+  **B/Esc** goes back.
+- Changes apply to the running pad at once and are written to `bindings.ini`; the button prompts update
+  at the next start.
+- Mouse buttons are not rebound here: left/right/middle follow the seat (fire/aim/steer).
+- A letter is stored by the key's physical place, so WASD stays under the fingers on AZERTY.
+
 ---
 
 ## 3. Updating GPU Drivers or `larp.exe` (Clearing Shader Cache)

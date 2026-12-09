@@ -46,7 +46,7 @@ Keep captures outside the repository.
 ## Candidates from the first review
 
 A five-agent read-only review of this tree ranked the items below. These were
-fixed in `perf/mechanical-wins` (`b980410`):
+fixed in `perf/mechanical-wins`:
 
 | Fixed | Where |
 |---|---|
@@ -55,17 +55,24 @@ fixed in `perf/mechanical-wins` (`b980410`):
 | Cached image re-read and image copy on every launch | `crates/larp-loader/src/windows.rs`, `prepare.rs` |
 | MD5 constants computed with `sin()` per block | `crates/larp-shader/src/emit/container.rs` |
 | Input telemetry ran in release | `crates/larp-hle/src/modules/gameinput.rs` |
+| Pipeline blob names read once (`on_disk` is a memory lookup, not a `metadata` call per listed pipeline) | `crates/larp-gpu/src/pipeline/blobs.rs` (`PRESENT`) |
+| Unchanged render-target sets are not rebuilt or re-recorded | `crates/larp-gpu/src/draw.rs` (`set_targets`, `RtvRecord::same`) |
+| Refreshes end by an epoch increment, not a set clear per copy | `crates/larp-gpu/src/host.rs` (`Deferred::refreshed`) |
 
 Still candidates (measure before changing):
 
 | Candidate | Where |
 |---|---|
 | Two global mutexes per title buffer copy (~14k/frame in the authors' run) | `crates/larp-gpu/src/host.rs`, `watch.rs`, `texevents.rs` |
-| `deferred.refreshed.clear()` costs the set's capacity per copy | `crates/larp-gpu/src/host.rs` |
-| `OMSetRenderTargets` rebuilds views for unchanged targets | `crates/larp-gpu/src/draw.rs` |
 | Global `Mutex` per stage in `memory::ready` | `crates/larp-gpu/src/memory.rs` |
 | 247 `GetAsyncKeyState` calls per 8 ms poll | `crates/larp-hle/src/modules/gameinput.rs` |
 | Per-instruction `String` and `Vec` churn in shader lowering | `crates/larp-shader/src/emit/shader.rs` |
+
+Measured on 2026-12-08 (RX 7800 XT, Series S, 4K FSR performance): after the
+blob index the hold was 6.9 s for 4,174 drawn+dispatched, with 0 logged
+pipeline waits and 0 stalls; the game ran 30 fps at 7,384 draws. The remaining
+stutter source is the background pipeline compile; `LARP_PRELOAD=1` finishes
+those in one run so the next start is warm.
 
 ## Before a release
 
